@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# Model weights (downloaded automatically on first use)
+*.pt
+runs/
+
+# Local data (sample files live in sample_data/)
+data/
+
+# Secrets
+.env
+.streamlit/secrets.toml
+
+# System and editors
+.DS_Store
+.vscode/
+.idea/
