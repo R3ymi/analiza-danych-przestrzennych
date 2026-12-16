@@ -21,3 +21,6 @@ data/
 .DS_Store
 .vscode/
 .idea/
+
+# Saved task page (course materials)
+polecenie/

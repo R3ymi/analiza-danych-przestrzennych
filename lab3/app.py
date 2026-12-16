@@ -77,9 +77,9 @@ def detect_tile(image: np.ndarray, col: int, row: int) -> list[dict]:
         # Overlapping tiles see the same car twice; keep it only in the tile whose inner part holds its centre (why british centre chat, why?).
         inner = (col == 0 or cx >= OVERLAP / 2) and (row == 0 or cy >= OVERLAP / 2) \
             and (col + TILE >= image.shape[1] or cx < TILE - OVERLAP / 2) \
-            and (row + TILE >= image.shape[0] or cx < TILE - OVERLAP / 2)
+            and (row + TILE >= image.shape[0] or cy < TILE - OVERLAP / 2)
         if label in VEHICLE_CLASSES and inner:
-            box = {"label":label, "score":score, "corners":corners+(col+row)}
+            box = {"label":label, "score":score, "corners":corners + (col, row)}
             box["color"] = centre_color(tile,cx,cy)
             boxes.append(box)
     return boxes
@@ -149,6 +149,10 @@ with st.sidebar:
     st.write(f"Układ współrzędnych: {meta['crs'] or 'brak (zwykły TIFF)'}")
     if meta['crs']:
         st.write(f"Rozmiar piksela: {meta['res'][0]:.2f} x {meta['res'][1]:.2f}")
+        left, top = meta["transform"] * (0, 0)  # pixel corner (col 0, row 0) -> map coordinates
+        right, bottom = meta["transform"] * (meta["width"], meta["height"])
+        st.write(f"Lewy górny narożnik: x = {left:.2f}, y = {top:.2f}")
+        st.write(f"Prawy dolny narożnik: x = {right:.2f}, y = {bottom:.2f}")
 
 
 # Results live in session_state, so they survive reruns (e.g. moving the slider); a new file clears them.
