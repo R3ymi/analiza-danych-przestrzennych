@@ -7,6 +7,7 @@ import io
 import plotly.graph_objects as go
 from PIL import Image
 import pandas as pd
+import json
 
 MODEL_FILE = "yolo11n-obb.pt" #trained on DOTA (aerial images), downloaded on first use
 VEHICLE_CLASSES = {"small vehicle", "large vehicle"}
@@ -21,12 +22,12 @@ PLOTLY_CONFIG = {"scrollZoom": True, "displaylogo": False}
 
 COLOR_PATCH = 5 # side (px) of the square in the box centre whose mean colour describes the car
 
-def centre_color(tile: np.ndarray, cx: float, cy:float) -> tuple[int,int,int]:
-    """Mean RGB of a small square around (cx, cy): the car roof, i.e. its approximate colour."""
+def centre_color(tile: np.ndarray, cx: float, cy:float, stat=np.mean) -> tuple[int,int,int]:
+    """Mean (or median, with stat=np.median) RGB of a small square around (cx, cy): the car roof, i.e. its approximate colour."""
     half = COLOR_PATCH //2
     x,y = int(cx), int(cy)
     patch = tile[max(y-half, 0):y + half + 1, max(x-half, 0):x + half + 1]
-    return tuple(int(v) for v in patch.reshape(-1,3).mean(axis=0).round())
+    return tuple(int(v) for v in stat(patch.reshape(-1,3), axis=0).round())
 
 def to_hex(color: tuple[int,int,int]) -> str:
     return "#{:02x}{:02x}{:02x}".format(*color)
@@ -34,6 +35,21 @@ def to_hex(color: tuple[int,int,int]) -> str:
 def color_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
     """Euclidean distance in RGB: 0 = the same colour, about 441 = black vs white."""
     return float(np.linalg.norm(np.subtract(a,b)))
+
+def rgb_to_lab(color: tuple[int, int, int]) -> np.ndarray:
+    """sRGB (0-255) -> CIELAB (L*, a*, b*), D65 white point; the same formulas as skimage.color.rgb2lab."""
+    c = np.asarray(color, dtype=float) / 255
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)  # undo the sRGB gamma -> linear light
+    xyz = np.array([[0.412453, 0.357580, 0.180423],
+                    [0.212671, 0.715160, 0.072169],
+                    [0.019334, 0.119193, 0.950227]]) @ c
+    xyz /= (0.95047, 1.0, 1.08883)  # relative to the D65 white
+    f = np.where(xyz > (6 / 29) ** 3, np.cbrt(xyz), xyz / (3 * (6 / 29) ** 2) + 4 / 29)
+    return np.array([116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])])
+
+def delta_e(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    """CIE76 colour difference: Euclidean distance in CIELAB; about 2.3 = just noticeable, 100 = black vs white."""
+    return float(np.linalg.norm(rgb_to_lab(a) - rgb_to_lab(b)))
 
 @st.cache_resource
 def load_model() -> YOLO:
@@ -47,6 +63,7 @@ def read_geotiff(data: bytes) -> tuple[np.ndarray, dict]:
         meta = {
             "width": src.width, "height": src.height, "count": src.count, "dtype": src.dtypes[0],
             "crs":src.crs.to_string() if src.crs else None, "res": src.res, "transform": src.transform,
+            "projected": bool(src.crs and src.crs.is_projected),  # True: res is in metres, so areas make sense
         }
     if bands.shape[0] == 1: # single band -> grayscale shown as RGB
         bands = np.repeat(bands, 3, axis=0)
@@ -81,6 +98,7 @@ def detect_tile(image: np.ndarray, col: int, row: int) -> list[dict]:
         if label in VEHICLE_CLASSES and inner:
             box = {"label":label, "score":score, "corners":corners + (col, row)}
             box["color"] = centre_color(tile,cx,cy)
+            box["color_median"] = centre_color(tile, cx, cy, np.median)  # median ignores a few glare pixels
             boxes.append(box)
     return boxes
 
@@ -118,19 +136,40 @@ def interactive_view(image: np.ndarray, boxes = list[dict]) -> go.Figure:
     
     return fig
 
-def results_table(boxes: list[dict], transform) -> pd.DataFrame:
+def results_table(boxes: list[dict], transform, color_key: str = "color") -> pd.DataFrame:
     """One row per vehicle: class, confidence, colour, centre in pixels and in map coordinates."""
     rows = []
     for box in boxes:
         col, row = box["corners"].astype(float).mean(axis=0) #float64: map coordinates need the precision
         x,y = transform * (col, row) # pixel -> map coordinates of the box centre
-        r, g, b = box["color"]
+        color = box[color_key]
+        r, g, b = color
         rows.append({"klasa": box["label"], "pewność": round(box["score"],2),
-                     "próbka":to_hex(box["color"]), "kolor": to_hex(box["color"]), "R":r, "G":g, "B":b,
+                     "próbka":to_hex(color), "kolor": to_hex(color), "R":r, "G":g, "B":b,
                      "kolumna": round(col), "wiersz": round(row), "x": round(x,2), "y":round(y,2) 
         })
 
     return pd.DataFrame(rows, columns=["klasa","pewność","próbka","kolor","R","G","B", "kolumna", "wiersz", "x", "y"])
+
+def results_geojson(table: pd.DataFrame, crs: str | None) -> str:
+    """Vehicles as GeoJSON points in box centres, in the raster CRS (e.g. EPSG:2180), ready for QGIS."""
+    features = []
+    for record in table.drop(columns=["próbka"]).to_dict("records"):
+        x, y = record.pop("x"), record.pop("y")
+        features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [x, y]}, "properties": record})
+    collection = {"type": "FeatureCollection", "features": features}
+    if crs:  # GeoJSON assumes WGS 84; the "crs" member (read by GDAL/QGIS) says the coordinates are in another CRS
+        collection["crs"] = {"type": "name", "properties": {"name": "urn:ogc:def:crs:" + crs.replace(":", "::")}}
+    return json.dumps(collection, ensure_ascii=False, default=lambda v: v.item())  # numpy scalars -> plain numbers
+
+def confidence_histogram(boxes: list[dict], conf: float) -> go.Figure:
+    """Histogram of the confidence of all detections, with the current threshold as a dashed line."""
+    fig = go.Figure(go.Histogram(x=[b["score"] for b in boxes], xbins={"start": MIN_CONF, "end": 1.0, "size": 0.05},
+                                 marker={"color": BOX_COLOR}))
+    fig.add_vline(x=conf, line_dash="dash", line_color="red")
+    fig.update_layout(height=250, margin={"l": 0, "r": 0, "t": 10, "b": 0}, bargap=0.05,
+                      xaxis_title="pewność", yaxis_title="liczba")
+    return fig
 
 ######################################### KOD STRONY
 st.set_page_config(page_title="Simple Cars Detector", page_icon="🍺", layout="wide")
@@ -177,17 +216,41 @@ if boxes is None:
 conf = st.slider("Próg pewności",MIN_CONF, 0.95, 0.25, 0.05)
 shown = [b for b in boxes if b["score"] >= conf]
 
+# Colour of a car: mean or median of the patch in the box centre (median is less sensitive to glare).
+color_key = "color_median" if st.radio("Kolor pojazdu", ["średnia", "mediana"], horizontal=True) == "mediana" else "color"
+
 if st.checkbox("Filtruj po kolorze"):
-    left, right = st.columns([1,3])
+    left, middle, right = st.columns([1, 1, 3])
     target = left.color_picker("Kolor wzorcowy", "#ffffff")
-    tolerance = right.slider("Tolerancja koloru (odległość w RGB)", 10, 200, 60, 10)
+    metric = middle.radio("Miara różnicy", ["RGB", "CIELAB (ΔE)"])
+    if metric == "RGB":
+        tolerance = right.slider("Tolerancja koloru (odległość w RGB)", 10, 200, 60, 10)
+        distance = color_distance
+    else:
+        tolerance = right.slider("Tolerancja koloru (ΔE w CIELAB)", 5, 100, 25, 5)
+        distance = delta_e
     target_rgb = tuple(int(target[i:i+2], 16) for i in (1,3,5)) #rrggbb" -> (r,g,b)
-    shown = [b for b in shown if color_distance(b["color"], target_rgb) <= tolerance]
+    shown = [b for b in shown if distance(b[color_key], target_rgb) <= tolerance]
+
+with st.sidebar:
+    st.header("Statystyki")
+    st.write(pd.Series([b["label"] for b in shown], name="liczba", dtype=str).value_counts().rename_axis("klasa"))
+    if meta["projected"]:
+        area_ha = meta["width"] * meta["res"][0] * meta["height"] * meta["res"][1] / 10_000  # m2 -> ha
+        st.write(f"Powierzchnia obrazu: {area_ha:.3f} ha")
+        st.write(f"Gęstość: {len(shown) / area_ha:.0f} pojazdów/ha")
+    st.caption("Pewność wszystkich wykryć (linia: próg)")
+    st.plotly_chart(confidence_histogram(boxes, conf), config={"displayModeBar": False}, width="stretch")
 
 st.subheader(f"Wykryte pojazdy: {len(shown)}")
 st.caption("Kółko myszy przybliża i oddala, przeciąganie przesuwa obraz, podwójne kliknięcie wraca do całości.")
 st.plotly_chart(interactive_view(image, shown), config=PLOTLY_CONFIG, width="stretch")
 
-table = results_table(shown, meta["transform"])
+table = results_table(shown, meta["transform"], color_key)
 # "próbka": the cell is painted with the car colour (WHY BRITISH) (text in the same color(!!), so only the swatch is visible)
 st.dataframe(table.style.map(lambda c: f"background-color: {c}; color: {c}", subset=["próbka"]).format(precision=2), hide_index=True)
+
+left, right = st.columns(2)
+left.download_button("Pobierz CSV", table.to_csv(index=False), "pojazdy.csv", "text/csv")
+right.download_button("Pobierz GeoJSON (QGIS)", results_geojson(table, meta["crs"]), "pojazdy.geojson",
+                      "application/geo+json")

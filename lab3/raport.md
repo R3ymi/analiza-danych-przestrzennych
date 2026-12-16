@@ -166,6 +166,96 @@ Przy tolerancji 150–200 filtr „czarny” zaczyna obejmować też auta granat
 ![Filtr koloru białego](images/08_filtr_bialy.png)
 *Rys. 8. Pojazdy o kolorze w odległości ≤ 60 od bieli (51 z 145).*
 
+## Zadania dodatkowe
+Wszystkie zadania dodatkowe zrealizowano w `app.py`. Wyniki podano dla obrazu `opole_10cm.tif` przy progu pewności 0,25 (145 pojazdów).
+
+### 1. Eksport wyników do CSV
+Pod tabelą dodano przycisk **Pobierz CSV** (`st.download_button`), który zapisuje aktualnie wyświetlaną tabelę jako `pojazdy.csv` (`table.to_csv(index=False)`). Plik uwzględnia oba filtry, czyli próg pewności i kolor. Przykładowy wynik zapisano w `wyniki/pojazdy.csv`.
+
+### 2. Eksport do GIS (GeoJSON)
+Drugi przycisk, **Pobierz GeoJSON (QGIS)**, zapisuje pojazdy jako warstwę punktową `pojazdy.geojson`. Plik buduje funkcja `results_geojson` przy użyciu samego modułu `json`, bez dodatkowych bibliotek:
+- każdy pojazd to obiekt `Feature` z geometrią `Point` w środku ramki,
+- atrybuty to kolumny tabeli: klasa, pewność, kolor, R, G, B, kolumna i wiersz,
+- współrzędne zapisane są w układzie rastra (EPSG:2180), a nie w WGS 84.
+
+Standard GeoJSON zakłada układ WGS 84, dlatego układ pliku zapisano w polu `crs` (`urn:ogc:def:crs:EPSG::2180`). To pole odczytują GDAL i QGIS, więc punkty trafiają we właściwe miejsce bez ręcznego wybierania układu. Przykładowy plik zapisano w `wyniki/pojazdy.geojson`.
+
+Poprawność współrzędnych sprawdzono, nakładając punkty z pliku na ortofotomapę w układzie EPSG:2180 (Rys. 9). Wszystkie 145 punktów leży na samochodach.
+
+![Punkty z GeoJSON na tle ortofotomapy](images/09_geojson_punkty.png)
+*Rys. 9. Pojazdy z pliku `pojazdy.geojson` na tle ortofotomapy, osie we współrzędnych EPSG:2180.*
+
+### 3. Lepsza miara koloru: CIELAB
+Odległość w RGB nie odpowiada temu, jak człowiek postrzega różnice kolorów. Dodano więc drugą miarę: różnicę kolorów **ΔE (CIE76)**, czyli odległość euklidesową w przestrzeni **CIELAB**. Polecenie sugerowało bibliotekę scikit-image, ale przeliczenie RGB → CIELAB napisano w NumPy (funkcja `rgb_to_lab`), aby nie dodawać zależności:
+1. usunięcie korekcji gamma sRGB (przejście do wartości liniowych),
+2. przeliczenie do przestrzeni XYZ macierzą sRGB i normalizacja względem bieli D65,
+3. przeliczenie XYZ → L\*a\*b\*.
+
+Funkcję sprawdzono na kolorach wzorcowych: biel daje (100, 0, 0), czerwień `#ff0000` daje (53,24; 80,09; 67,20), a ΔE między czernią i bielą wynosi 100. W interfejsie dodano przełącznik **Miara różnicy** (RGB lub CIELAB). Dla CIELAB suwak tolerancji ma zakres 5–100, domyślnie 25.
+
+Dla czystych kolorów wzorcowych liczba pojazdów, które przechodzą przez filtr:
+
+| Kolor wzorcowy | RGB 60 | RGB 100 | RGB 150 | ΔE 15 | ΔE 25 | ΔE 35 | ΔE 50 |
+|---|---|---|---|---|---|---|---|
+| biały `#ffffff` | 51 | 56 | 66 | 53 | 62 | 67 | 81 |
+| czarny `#000000` | 0 | 6 | 38 | 0 | 4 | 35 | 51 |
+| czerwony `#ff0000` | 0 | 0 | 4 | 0 | 0 | 0 | 2 |
+
+Dla czystej czerwieni nie pomaga żadna miara. Czerwone samochody na zdjęciu mają kolor ok. L\* = 36–61, a\* = 22–52, czyli są ciemniejsze i znacznie mniej nasycone niż `#ff0000` (a\* = 80). Ich odległość od czystej czerwieni wynosi ΔE 48–87.
+
+Różnicę między miarami widać dopiero przy realistycznym kolorze wzorcowym. Za wzorzec przyjęto medianę kolorów 10 czerwonych samochodów z obrazu: `#a55253`, czyli (165, 82, 83).
+
+| Miara i tolerancja | Wybrane pojazdy | w tym czerwone | inne |
+|---|---|---|---|
+| RGB 60 | 9 | 9 | 0 |
+| RGB 80 | 15 | 10 | 5 |
+| RGB 100 | 30 | 10 | 20 |
+| ΔE 25 | 9 | 9 | 0 |
+| ΔE 30 | 10 | 10 | 0 |
+| ΔE 40 | 11 | 10 | 1 |
+
+W RGB nie da się dobrać tolerancji, która wybiera wszystkie czerwone auta i tylko je. Przy tolerancji 80 do wyniku dochodzi 5 aut szarych i srebrnych, np. (100, 107, 115). Szary kolor jest w RGB tak samo daleko od wzorca jak ciemniejsze czerwone auta. W CIELAB przy ΔE 30 filtr wybiera dokładnie 10 czerwonych samochodów (Rys. 10). CIELAB oddziela barwę (a\*, b\*) od jasności (L\*), więc auta szare, o a\* bliskim zera, są w niej daleko od czerwieni, nawet gdy mają podobną jasność.
+
+![Filtr czerwieni w RGB i CIELAB](images/10_filtr_czerwony_rgb_lab.png)
+*Rys. 10. Filtr koloru `#a55253`: RGB z tolerancją 80 (z lewej, 15 pojazdów, w tym szare auta) i CIELAB z ΔE ≤ 30 (z prawej, 10 czerwonych pojazdów).*
+
+### 4. Odporność na odblaski: mediana
+Funkcja `centre_color` dostała parametr `stat`. Przy detekcji zapisywane są teraz dwa kolory każdego pojazdu: średnia (`color`) i mediana (`color_median`) z kwadratu 5 × 5 px. W interfejsie przełącznik **Kolor pojazdu** wybiera, który z nich używać w filtrze i w tabeli.
+
+Porównanie obu kolorów dla 145 pojazdów:
+- dla połowy pojazdów różnica jest mniejsza niż 2,2 (w skali RGB 0–441), czyli praktycznie niewidoczna,
+- dla 29 pojazdów różnica przekracza 10, a dla 13 przekracza 20,
+- największe różnice (do 48) mają białe i srebrne auta. Na przykład średnia (193, 204, 214) i mediana (221, 231, 243). Kilka ciemnych pikseli (krawędź szyby, szyberdach, bagażnik dachowy) zaniża średnią, a mediana je pomija.
+
+Wpływ na filtrowanie:
+
+| Filtr | średnia | mediana |
+|---|---|---|
+| biały, RGB 60 | 51 | 53 |
+| biały, RGB 150 | 66 | 68 |
+| czarny, RGB 200 | 52 | 53 |
+| czerwony, RGB 150 | 4 | 5 |
+| biały, ΔE 25 | 62 | 62 |
+| biały, ΔE 15 | 53 | 55 |
+
+Mediana zmienia wynik tylko nieznacznie: o 0–2 pojazdy. Najbardziej pomaga białym autom, których kolor przestaje być zaniżany przez ciemne elementy dachu. Przy kwadracie 5 × 5 px odblaski i ciemne detale zajmują zwykle tylko kilka pikseli, więc średnia też daje rozsądny wynik.
+
+### 5. Statystyki w panelu bocznym
+W panelu bocznym, w sekcji **Statystyki**, dodano:
+- liczbę pojazdów każdej klasy po zastosowaniu filtrów (dla progu 0,25: 142 `small vehicle` i 3 `large vehicle`),
+- histogram pewności wszystkich wykryć (przedziały co 0,05) z czerwoną linią przerywaną w miejscu aktualnego progu.
+
+Histogram od razu pokazuje opisany w zadaniu 4a dwumodalny rozkład pewności: większość wykryć ma pewność 0,7–0,9, a w okolicy progu jest tylko kilka. Widać więc, ile wykryć odetnie zmiana progu.
+
+### 6. Gęstość parkowania
+Powierzchnia obrazu liczona jest z rozmiaru i rozdzielczości piksela:
+
+$$
+P = (\text{szerokość} \cdot res_x) \cdot (\text{wysokość} \cdot res_y) = (1024 \cdot 0{,}1\ \text{m}) \cdot (1024 \cdot 0{,}1\ \text{m}) = 10\,485{,}76\ \text{m}^2 \approx 1{,}049\ \text{ha}
+$$
+
+Gęstość to liczba wyświetlanych pojazdów podzielona przez powierzchnię w hektarach. Dla progu 0,25 wynosi **138 pojazdów/ha**, czyli jeden pojazd na ok. 72 m² obrazu. Wynik dotyczy całego obrazu razem z budynkami, drogami i trawnikami, więc na samych parkingach gęstość jest znacznie wyższa. Gęstość liczona jest tylko dla układów odwzorowanych (`crs.is_projected`), w których rozmiar piksela jest w metrach. W układzie geograficznym (np. EPSG:4326) piksel ma wymiary w stopniach i taka powierzchnia nie miałaby sensu.
+
 ## Wyniki i wnioski
 Zbudowano działającą aplikację Streamlit, która dla wgranego pliku GeoTIFF wykrywa pojazdy, rysuje obrócone ramki na interaktywnym podglądzie i podaje położenie każdego pojazdu w pikselach i w układzie mapy. Na ortofotomapie 10 cm aplikacja wykryła **145 pojazdów** przy progu 0,25.
 
@@ -175,4 +265,5 @@ Najważniejsze wnioski z ćwiczenia:
 - **Próg pewności 0,25** odrzuca fałszywe wykrycia (cienie, elementy konstrukcji), a zachowuje prawie wszystkie samochody. Wyższe progi usuwają przede wszystkim ciemne auta w cieniu.
 - **Model działania Streamlit wymusza inny styl programowania:** skrypt wykonuje się od nowa przy każdej interakcji, więc wyniki trzeba trzymać w `st.session_state`, a model i dane buforować (`cache_resource`, `cache_data`).
 - **Georeferencja** pozwala zamienić położenie ramki w pikselach na współrzędne PL-1992 jednym mnożeniem przez `transform`. Wynik detekcji staje się warstwą punktową, którą można dalej analizować w GIS.
-- **Kolor z dachu jest tylko przybliżeniem.** Odbicie nieba, cienie i kompresja obrazu zmieniają zmierzony kolor. Filtr dobrze działa dla aut białych, a dla czarnych i kolorowych wymaga dużej tolerancji. Lepszym rozwiązaniem byłoby porównywanie kolorów w przestrzeni HSV lub CIELAB.
+- **Kolor z dachu jest tylko przybliżeniem.** Odbicie nieba, cienie i kompresja obrazu zmieniają zmierzony kolor. Filtr dobrze działa dla aut białych, a dla czarnych i kolorowych wymaga realistycznego koloru wzorcowego. Porównywanie kolorów w CIELAB (ΔE) oddziela auta kolorowe od szarych znacznie lepiej niż odległość w RGB, a mediana zamiast średniej tylko nieznacznie poprawia wynik.
+- **Wynik detekcji można przenieść do GIS.** Eksport do CSV i GeoJSON w układzie EPSG:2180 pozwala analizować pojazdy dalej, np. w QGIS, lub liczyć wskaźniki takie jak gęstość parkowania (138 pojazdów/ha).
